@@ -1,0 +1,203 @@
+# Continuous monitoring of architectural technical debt (ADR-018).
+#
+# Copy this file to .github/workflows/ of the analyzed repository.
+# Pipeline: [AR1 || AR2] -> AR3 -> AR4.
+#
+# - On a push to the main branch, the run is recorded in the history of the
+#   system, kept in the Actions cache of that branch.
+# - On a pull request, the run is compared with that history and the comment
+#   of the pull request is created or updated.
+# - The HTML report of every run is attached to the run as an artifact.
+#
+# Options of the artifacts are read from atd.yml at the root of the repository
+# (ADR-004). While the framework repository is private, store a read-only
+# token in the secret ATD_FRAMEWORK_TOKEN; without it the public repository
+# is used.
+
+name: Architectural technical debt
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pull-requests: write
+
+concurrency:
+  group: atd-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ATD_REPOSITORY: jwgomes70/framework
+  ATD_REF: main
+  ATD_PYTHON: "3.12"
+
+jobs:
+  ar1:
+    name: AR1 static analysis
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.ATD_PYTHON }}
+      - name: Install AR1
+        env:
+          TOKEN: ${{ secrets.ATD_FRAMEWORK_TOKEN }}
+        run: |
+          source="github.com/${ATD_REPOSITORY}@${ATD_REF}#subdirectory=ar1_static"
+          if [ -n "$TOKEN" ]; then url="git+https://x-access-token:${TOKEN}@${source}"; else url="git+https://${source}"; fi
+          pip install --quiet "$url"
+      - name: Analyze
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/atd"
+          options=()
+          if [ -n "$BASE" ]; then options+=(--base-commit "$BASE"); fi
+          ar1 analyze --repo . --output "$RUNNER_TEMP/atd/c1.json" "${options[@]}"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atd-c1
+          path: ${{ runner.temp }}/atd/c1.json
+
+  ar2:
+    name: AR2 repository mining
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.ATD_PYTHON }}
+      - name: Install AR2
+        env:
+          TOKEN: ${{ secrets.ATD_FRAMEWORK_TOKEN }}
+        run: |
+          source="github.com/${ATD_REPOSITORY}@${ATD_REF}#subdirectory=ar2_mining"
+          if [ -n "$TOKEN" ]; then url="git+https://x-access-token:${TOKEN}@${source}"; else url="git+https://${source}"; fi
+          pip install --quiet "$url"
+      - name: Mine
+        run: |
+          mkdir -p "$RUNNER_TEMP/atd"
+          ar2 mine --repo . --output "$RUNNER_TEMP/atd/c2.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atd-c2
+          path: ${{ runner.temp }}/atd/c2.json
+
+  ar3:
+    name: AR3 reasoning engine
+    needs: [ar1, ar2]
+    # AR3 works with both contracts or with only one of them (PA4).
+    if: always() && (needs.ar1.result == 'success' || needs.ar2.result == 'success')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.ATD_PYTHON }}
+      - name: Install AR3
+        env:
+          TOKEN: ${{ secrets.ATD_FRAMEWORK_TOKEN }}
+        run: |
+          source="github.com/${ATD_REPOSITORY}@${ATD_REF}#subdirectory=ar3_engine"
+          if [ -n "$TOKEN" ]; then url="git+https://x-access-token:${TOKEN}@${source}"; else url="git+https://${source}"; fi
+          pip install --quiet "$url"
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: atd-c*
+          path: ${{ runner.temp }}/atd
+          merge-multiple: true
+      - name: Reason
+        run: |
+          inputs=()
+          for name in c1 c2; do
+            if [ -f "$RUNNER_TEMP/atd/$name.json" ]; then inputs+=(--$name "$RUNNER_TEMP/atd/$name.json"); fi
+          done
+          ar3 reason "${inputs[@]}" --output "$RUNNER_TEMP/atd/c3.json"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atd-c3
+          path: ${{ runner.temp }}/atd/c3.json
+
+  ar4:
+    name: AR4 dashboard
+    needs: ar3
+    if: always() && needs.ar3.result == 'success'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ env.ATD_PYTHON }}
+      - name: Install AR4
+        env:
+          TOKEN: ${{ secrets.ATD_FRAMEWORK_TOKEN }}
+        run: |
+          source="github.com/${ATD_REPOSITORY}@${ATD_REF}#subdirectory=ar4_dashboard"
+          if [ -n "$TOKEN" ]; then url="git+https://x-access-token:${TOKEN}@${source}"; else url="git+https://${source}"; fi
+          pip install --quiet "$url"
+      - uses: actions/download-artifact@v4
+        with:
+          name: atd-c3
+          path: ${{ runner.temp }}/atd
+      # The history of the system: pull requests read the history of the main
+      # branch; only runs on the main branch save it.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/history/atd.sqlite
+          key: atd-history-${{ github.run_id }}
+          restore-keys: atd-history-
+      - name: Record and report
+        id: report
+        run: |
+          mkdir -p "$RUNNER_TEMP/history"
+          db="$RUNNER_TEMP/history/atd.sqlite"
+          run=$(python -c "import json,sys; print(json.load(open(sys.argv[1]))['run_id'])" "$RUNNER_TEMP/atd/c3.json")
+          ar4 record --c3 "$RUNNER_TEMP/atd/c3.json" --db "$db"
+          ar4 report --db "$db" --run "$run" --output "$RUNNER_TEMP/atd/report.html"
+          code=0
+          ar4 pr-comment --db "$db" --run "$run" --output "$RUNNER_TEMP/atd/comment.md" || code=$?
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          if [ "$code" -ne 0 ] && [ "$code" -ne 2 ]; then exit "$code"; fi
+          cat "$RUNNER_TEMP/atd/comment.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/cache/save@v4
+        if: github.event_name != 'pull_request'
+        with:
+          path: ${{ runner.temp }}/history/atd.sqlite
+          key: atd-history-${{ github.run_id }}
+      - uses: actions/upload-artifact@v4
+        with:
+          name: atd-report
+          path: |
+            ${{ runner.temp }}/atd/report.html
+            ${{ runner.temp }}/atd/comment.md
+            ${{ runner.temp }}/atd/c3.json
+      - name: Comment on the pull request
+        if: github.event_name == 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          comment="$RUNNER_TEMP/atd/comment.md"
+          id=$(gh api "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" --paginate \
+                 --jq '.[] | select(.body | startswith("<!-- atd-report -->")) | .id' | head -n 1)
+          if [ -n "$id" ]; then
+            gh api -X PATCH "repos/${GITHUB_REPOSITORY}/issues/comments/${id}" -F body=@"$comment" > /dev/null
+          else
+            gh api -X POST "repos/${GITHUB_REPOSITORY}/issues/${NUMBER}/comments" -F body=@"$comment" > /dev/null
+          fi
+      # With fail_on_new in atd.yml, new items not marked by the team stop the
+      # pull request after the comment is published.
+      - name: New items not marked
+        if: steps.report.outputs.code == '2'
+        run: |
+          echo "New debt items were found and are not marked yet; see the pull request comment." >&2
+          exit 1

@@ -1,0 +1,6 @@
+# Configuration of the ATD framework for PiggyMetrics (ADR-004).
+version: 1
+
+system:
+  # The services with source code are described in the development compose file.
+  compose: docker-compose.dev.yml
